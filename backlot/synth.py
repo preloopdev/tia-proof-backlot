@@ -19,6 +19,7 @@ BASE_EPOCH = 1_672_531_200  # 2023-01-01T00:00:00Z
 TIME_RANGE = 63_072_000  # ~2 years
 
 
+# Every synthesized id derives from this one sha256 helper, so a seed maps to stable ids.
 def _digest(seed: str) -> str:
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()
 
