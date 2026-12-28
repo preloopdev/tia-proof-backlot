@@ -43,7 +43,7 @@ def _ulid(seed: str) -> str:
     return "".join(_CROCKFORD32[(value >> shift) & 31] for shift in range(125, -1, -5))
 
 
-def hnum(seed: str, start: int = 0, length: int = 8, salt: str = "") -> int:
+def hnum(seed: str, start: int = 0, length: int = 7, salt: str = "") -> int:
     """A stable non-negative integer derived from a hex slice of the digest."""
     h = _digest(salt + seed) if salt else _digest(seed)
     start %= 64
