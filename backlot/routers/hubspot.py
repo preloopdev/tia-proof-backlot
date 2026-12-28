@@ -1,0 +1,1796 @@
+"""HubSpot CRM v3 read surface (+ v4 associations), served under ``/hubspot``.
+
+The API is **polymorphic over ``{objectType}``** — one set of routes serves contacts, companies,
+deals, notes, and any custom object — so this router dispatches on a path variable rather than
+having a route per type, and the store keeps one table with the typed fields in a ``properties``
+JSON column (see ``backlot/store.py``).
+
+Paths and shapes follow what the official ``hubspot-api-client`` actually calls: **v3 for objects,
+v4 for associations**. HubSpot also publishes a newer date-versioned scheme
+(``/crm/objects/2026-03/…``); the SDK does not use it, so neither does Backlot.
+
+Read-only: ``search`` and ``batch/read`` are reads issued over POST and are served; create/update/
+delete are not.
+
+One contract deserves calling out because getting it wrong hangs clients rather than erroring: the
+official client's ``fetch_all`` loops until a page has **no** ``paging.next``, so the last page must
+omit it. :func:`_page` is the single place that decides this.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import unicodedata
+from functools import lru_cache
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict
+
+from backlot import ascii_folding, auth, published, store, synth
+from backlot.acl import Caller
+from backlot.errors.atlassian import _java_double as _parse_java_double
+from backlot.openapi import qp
+from backlot.routers import json_body
+
+router = APIRouter(prefix="/hubspot", tags=["hubspot"])
+
+# `hubspot/utils/objects.py` in the official client pages at 100 (PAGE_MAX_SIZE); a larger `limit`
+# is clamped rather than rejected, matching how HubSpot itself caps a page.
+_PAGE_MAX = 100
+# The associations endpoint pages at 500 per request, like the vendor's.
+_ASSOC_PAGE_MAX = 500
+
+# Object types whose archived listing api.hubapi.com refused with a 400, measured 2026-10-08,
+# mapped to the objectTypeId and name that 400's message gives. The standard types the key had no
+# scope for, and custom objects (the key cannot read their schemas), were not measured and serve
+# the archived view here.
+_NO_ARCHIVED_PAGING = {
+    "meetings": "0-47 (MEETING_EVENT)",
+    "communications": "0-18 (COMMUNICATION)",
+    "deal_splits": "0-72 (DEAL_SPLIT)",
+    "quote_templates": "0-64 (QUOTE_TEMPLATE)",
+}
+
+
+# --- OpenAPI enrichment --------------------------------------------------
+# Query params are documented with openapi_extra (merges with path params, no signature change);
+# POST bodies are read via _json_body, so they are declared as a requestBody the same way.
+
+
+class _HLoose(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+
+class HubspotObject(_HLoose):
+    id: str
+    properties: dict = {}
+
+
+class HubspotPage(_HLoose):
+    results: list[dict] = []
+
+
+# Only parameters Backlot actually honours are advertised: `propertiesWithHistory` and inline
+# `associations` expansion are not implemented, and declaring them would have clients ask for data
+# that silently never arrives (worse for `propertiesWithHistory`, which also makes the official
+# client drop its page size to 50).
+_P_LIST = [qp("limit", "integer"), qp("after"), qp("properties"), qp("archived", "boolean")]
+_P_READ = [qp("properties"), qp("archived", "boolean")]
+_P_ASSOC = [qp("limit", "integer"), qp("after")]
+
+_FILTER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "propertyName": {"type": "string"},
+        "operator": {"type": "string"},
+        "value": {"type": "string"},
+        "values": {"type": "array", "items": {"type": "string"}},
+        "highValue": {"type": "string"},
+    },
+}
+_B_SEARCH = {
+    "requestBody": {
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "filterGroups": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "filters": {"type": "array", "items": _FILTER_SCHEMA}
+                                },
+                            },
+                        },
+                        "sorts": {"type": "array", "items": {"type": "object"}},
+                        "query": {"type": "string"},
+                        "properties": {"type": "array", "items": {"type": "string"}},
+                        "limit": {"type": "integer"},
+                        "after": {"type": "string"},
+                    },
+                }
+            }
+        }
+    }
+}
+_B_BATCH = {
+    "parameters": [qp("archived", "boolean")],
+    "requestBody": {
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "inputs": {
+                            "type": "array",
+                            "items": {"type": "object", "properties": {"id": {"type": "string"}}},
+                        },
+                        "properties": {"type": "array", "items": {"type": "string"}},
+                        "idProperty": {"type": "string"},
+                    },
+                }
+            }
+        }
+    },
+}
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def _error(status: int, message: str, category: str = "VALIDATION_ERROR") -> JSONResponse:
+    return JSONResponse(
+        status_code=status, content={"status": "error", "message": message, "category": category}
+    )
+
+
+# batch/read refuses more than this many ids, each counted once as `_batch_read_id` reads it.
+# Measured against api.hubapi.com on 2026-10-01 and 2026-10-22: 101 ids is 400 with this message
+# on contacts, companies, deals and `0-1`, sent as strings or as `{"id": …}`, under `idProperty`
+# and `archived=true` alike; 100 is still read, and so are 101 copies of one id, 200 inputs naming
+# 100 ids twice, and the ids `1` to `100` with `{"id": 5}` among them. Beside those 100, `" 1"`,
+# `"01"`, `5.0`, `1e0`, `true` and `{"id": 101}` each made a 101st, and so did an email differing
+# from another only in case under `idProperty=email`. A `null` input, and a body
+# `_refuse_a_batch_read_shape` refuses, are refused first at any count. An empty `inputs`, and a
+# body without one, stay 200.
+_HUBSPOT_BATCH_MAX = 100
+_HUBSPOT_BATCH_TOO_MANY = (
+    "The maximum number of inputs supported in a batch is 100. "
+    "Please reduce the number of items and try again"
+)
+
+
+def _batch_read_id(raw: bytes, i: int, item) -> str:
+    """The id `batch_read` looks ``inputs[i]`` up by. A string in `inputs` is answered as
+    ``{"id": <that string>}`` is (measured 2026-10-11), and a number or boolean id is echoed as the
+    body ``raw`` spells it (`1e3`, `1E3`, `1.0`, `-0.0`, `true`), measured 2026-10-11 and
+    2026-10-18; an integer naming a record finds it."""
+    rid = item if isinstance(item, str) else item["id"]
+    if isinstance(rid, str):
+        return rid
+    text, start, end = _token_span(raw, ("inputs", i, "id"))
+    return text[start:end]
+
+
+# Real's answer on the record route for an id that parses but names nothing visible: this page,
+# 197 bytes, under a Latin-1 content type although its own `<meta>` says utf-8. `contacts/1`,
+# `contacts/9223372036854775807` and `deals/{a contact's id}` answered it byte for byte the same
+# against api.hubapi.com on 2026-09-30, 2026-10-14 and 2026-10-15.
+_MISSING_RECORD_PAGE = (
+    b"<html>\n<head>\n"
+    b'<meta http-equiv="Content-Type" content="text/html;charset=utf-8"/>\n'
+    b"<title>Error 404 Not Found</title>\n</head>\n"
+    b"<body><h2>HTTP ERROR 404</h2>\n<p>Resource not found</p>\n</body>\n</html>\n"
+)
+
+
+def _missing_record() -> Response:
+    return Response(
+        _MISSING_RECORD_PAGE, status_code=404, media_type="text/html;charset=iso-8859-1"
+    )
+
+
+def _reason_page(status: int, reason: str) -> bytes:
+    """Real's page for a 405 and a 406, which names its reason where the 404's page has a sentence.
+    Measured against api.hubapi.com on 2026-10-19: 229 bytes for the 405 and 221 for the 406, the
+    same on every request."""
+    return (
+        b"<html>\n<head>\n"
+        b'<meta http-equiv="Content-Type" content="text/html;charset=utf-8"/>\n'
+        b"<title>Error %d %s</title>\n</head>\n"
+        b"<body><h2>HTTP ERROR %d</h2>\n<p>Reason:\n<pre>    %s</pre></p>\n</body>\n</html>\n"
+    ) % (status, reason.encode(), status, reason.encode())
+
+
+# The `Cache-Control` real's 405 and 406 carry on a `GET`, `POST` or `HEAD` (api.hubapi.com,
+# 2026-10-19 and 2026-10-22).
+_NO_STORE = {"Cache-Control": "must-revalidate,no-cache,no-store"}
+
+
+def _asks_for_the_page(accept: str | None) -> bool:
+    """Whether an `Accept` gets real's 405 and 406 page: absent, or listing `text/html`, `text/*` or
+    `*/*` exactly as written, with no parameter but a `q` that is not zero, and no member's `q`
+    negative, `-0` included. A member's `q` is its last `q=` (lower-case), read the way Java's
+    `Double.parseDouble` reads one, and zero where that throws; real's answers below match that
+    reading, which HubSpot does not document.
+
+    Measured against api.hubapi.com on 2026-10-22, on `GET …/search` and the contacts listing: no
+    `Accept`, `*/*`, `text/*`, `application/json, text/html`, ` text/html`, `text/html;q=0.5` and
+    `text/html ; q=0.5` got the page, and `application/json`, `application/xml`, `text/plain`,
+    `TEXT/HTML`, `text/html;level=1` and `text/html; q=0` got the status with no body. On
+    2026-10-23, on `GET …/search`: `text/html` with `q=NaN`, `q=-NaN`, `q=Infinity`, `q=1e0`,
+    `q=0x1p0`, `q=1d`, `q=.5` or `q=0;q=0.5` got the page, and with `q=abc`, `q=`, `q=inf`, `q=1_0`,
+    `q=-1`, `q=-0`, `q=-Infinity`, `q=0.5;q=0` or `Q=0.5` did not, nor did `application/*`,
+    `text/html, application/json;q=-1` or `application/json;q=-1, text/html`.
+    """
+    if accept is None:
+        return True
+    page = False
+    for entry in accept.split(","):
+        media, *params = (part.strip() for part in entry.split(";"))
+        weights = [p[2:] for p in params if p.startswith("q=")]
+        weight = _parse_java_double(weights[-1]) if weights else 1.0
+        if weight is None:
+            weight = 0.0
+        if weight == weight and math.copysign(1.0, weight) < 0:
+            return False
+        if media in ("text/html", "text/*", "*/*") and len(weights) == len(params) and weight != 0:
+            page = True
+    return page
+
+
+def _error_page(request: Request, status: int, reason: str, headers: dict) -> Response:
+    """Real's 405 or 406, which its server writes for itself: a `GET`, `POST` or `HEAD` carries
+    :data:`_NO_STORE`, and the page when :func:`_asks_for_the_page`; a `PUT`, `PATCH` or `DELETE`
+    carries neither (measured 2026-10-22: `PATCH` and `DELETE` on a record with `Accept: text/html`
+    got a bare 406, and `PUT` on a record a bare 405)."""
+    if request.method not in ("GET", "POST", "HEAD"):
+        return Response(status_code=status, headers=headers)
+    headers = {**headers, **_NO_STORE}
+    if not _asks_for_the_page(request.headers.get("accept")):
+        return Response(status_code=status, headers=headers)
+    return Response(
+        _reason_page(status, reason),
+        status_code=status,
+        headers=headers,
+        media_type="text/html;charset=iso-8859-1",
+    )
+
+
+def _record_id(record_id: str) -> str | JSONResponse:
+    """The id to look up, or real's 404 for one it won't look up.
+
+    Measured on the record and v4 associations routes (api.hubapi.com, 2026-09-30, 2026-10-14):
+    `0<a contact's id>`, `1` and `9223372036854775807` are looked up; `0` and `-1` are
+    `objectId is usually positive.`; `+1`, `1.0`, U+0661, `abc`, `9223372036854775808` and
+    `99999999999999999999999` are `objectId are usually numeric.`, with two spaces. `context.id`
+    holds the id as sent. Those ids fit one reading, applied here to every id: ASCII digits, an
+    optional `-` and leading zeros, naming a signed 64-bit value, looked up above 0 and "positive"
+    otherwise, and anything that doesn't parse "numeric". Real's body also carries a
+    `correlationId`, which this one leaves out."""
+    # At most 19 significant digits, so `int` never meets a string too long for it to convert.
+    m = re.fullmatch(r"(-?)0*([0-9]{1,19})", record_id)
+    value = int(m[1] + m[2]) if m else None
+    if value is not None and -(2**63) <= value < 2**63:
+        if value > 0:
+            return str(value)
+        message = "Object not found. objectId is usually positive."
+    else:
+        message = "Object not found.  objectId are usually numeric."
+    return JSONResponse(
+        status_code=404,
+        content={
+            "status": "error",
+            "message": message,
+            "context": {"id": [record_id]},
+            "category": "OBJECT_NOT_FOUND",
+        },
+    )
+
+
+def _existing_id(request: Request, record_id: str) -> str | None:
+    """``record_id`` if a record holds it, else None -- a PRIMARY KEY lookup (see
+    store.hubspot_by_id). All it does is confirm a row holds that id.
+
+    Unscoped by ACL on purpose: used only by _resolve_cursor, which needs the id to drive a
+    further, separately ACL-scoped query (list_hubspot_objects/hubspot_associations,
+    keyset-paginated past it) rather than to serve this row itself.
+
+    ``columns="id"``: this runs on every paged listing/association request's ``after``, and the row
+    it would otherwise pull in full is never used for anything but its existence."""
+    row = store.hubspot_by_id(auth.conn(request), record_id, columns="id")
+    return row["id"] if row is not None else None
+
+
+def _clamp(raw, default: int, cap: int) -> int:
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(n, cap))
+
+
+def _flag(raw) -> bool:
+    """`archived` is true when its value is `true` in any letter case, with nothing trimmed.
+    Measured against api.hubapi.com (2026-10-01, 2026-10-07, 2026-10-08): `true`, `TRUE` and `True`
+    serve the archived view (a 400 on the types in `_NO_ARCHIVED_PAGING`); `1`, `yes`, `abc`, an
+    empty value, and `true` with whitespace before or after it (a space, tab, newline, carriage
+    return or no-break space) serve the active one. The Python client `hubspot-api-client` 12.0.0
+    sends `True`/`False`, and the Node client `@hubspot/api-client` 14.0.1 sends `true`/`false`."""
+    return str(raw or "").lower() == "true"
+
+
+def _hidden_archived(row, request: Request) -> bool:
+    """Whether ``row`` is archived and the request did not ask for archived records, reading
+    `archived` as the listing does (`_flag` of its first value). Measured against api.hubapi.com
+    over a portal with one archived contact (2026-09-30, 2026-10-09): `GET …/{id}` answers it with
+    the 404 a missing id gets, and batch/read with the not-found error a missing id gets, unless the
+    first `archived` is `true` in any letter case; an active contact is served by both whatever
+    `archived` is."""
+    return row["archived"] is not None and not _flag(_first_query(request.query_params, "archived"))
+
+
+def _first_query(qp, name: str):
+    """The first value the query carries for ``name``, or ``None`` when it carries none.
+    Real reads a repeated `archived` on an object listing from its first value, where Starlette's
+    `QueryParams.get` returns the last. Measured against api.hubapi.com (2026-10-07, 2026-10-08):
+    `archived=true&archived=false` answers like `archived=true`, and `archived=false&archived=true`,
+    `archived=&archived=true` and `archived=yes&archived=true` like `archived=false`."""
+    values = qp.getlist(name)
+    return values[0] if values else None
+
+
+def _props(row) -> dict:
+    return store.jcol(row, "properties", {}) or {}
+
+
+def _record(row, keep: list[str] | None = None) -> dict:
+    """One CRM record in HubSpot's object shape. ``keep`` mirrors the ``properties`` query param:
+    a projection, not a different record."""
+    props = _props(row)
+    if keep:
+        props = {k: v for k, v in props.items() if k in keep}
+    out = {
+        # The stored column (assigned at import, see backlot.importer.byo), not a re-hash of
+        # HubSpot's id space is probed on a collision, so the row's own stored value
+        # with the value this very row was actually assigned and is looked up by.
+        "id": row["id"],
+        "properties": props,
+        "createdAt": synth.rfc3339_millis(row["created_ts"]),
+        "updatedAt": synth.rfc3339_millis(row["updated_ts"] or row["created_ts"]),
+        "archived": bool(row["archived"]),
+    }
+    return out
+
+
+def _page(rows, limit: int, keep: list[str] | None) -> dict:
+    """A paged listing. ``rows`` is limit+1 rows when a further page exists — the extra row is the
+    only evidence needed, and it is dropped from the response. ``paging.next`` is emitted ONLY
+    when it exists: the official client's fetch_all treats its absence as "done", so a server that
+    always emits it makes a real client loop forever."""
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    out: dict = {"results": [_record(r, keep) for r in rows]}
+    if has_more:
+        after = rows[-1]["id"]
+        out["paging"] = {"next": {"after": after, "link": f"?after={after}"}}
+    return out
+
+
+def _keep(raw) -> list[str] | None:
+    """`properties` arrives comma-separated on GET and as a list on POST."""
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        return [str(p) for p in raw]
+    return [p for p in str(raw).split(",") if p]
+
+
+# HubSpot's standard CRM objects exist in every portal whether or not any records do, so an empty
+# `deals` is an empty listing rather than an unknown type. Custom objects exist only where defined,
+# which for Backlot means present in the corpus.
+_STANDARD_OBJECT_TYPES = frozenset(
+    {
+        "contacts",
+        "companies",
+        "deals",
+        "tickets",
+        "line_items",
+        "products",
+        "quotes",
+        "notes",
+        "emails",
+        "meetings",
+        "calls",
+        "tasks",
+        "feedback_submissions",
+        # Standard objects beyond the CRM's original set -- commerce, sales and marketing types a
+        # portal answers for whether or not it holds any records. Each was asked of
+        # api.hubapi.com on 2026-08-24 with a scope-less key and answered 403 MISSING_SCOPES,
+        # the same as `deals`; `audit_logs`, `objects` and `tickets_pipelines` answered 400 and are
+        # therefore absent. This matters to a corpus that holds none of them: a type HubSpot
+        # resolves has to answer with an empty page, and answering 400 told the caller that a real
+        # type does not exist.
+        "orders",
+        "carts",
+        "subscriptions",
+        "commerce_payments",
+        "payments",
+        "invoices",
+        "quote_templates",
+        "discounts",
+        "fees",
+        "taxes",
+        "deal_splits",
+        "leads",
+        "appointments",
+        "courses",
+        "listings",
+        "services",
+        "users",
+        "goal_targets",
+        "marketing_events",
+        "campaigns",
+        "communications",
+        "postal_mail",
+        "partner_clients",
+    }
+)
+
+
+# A standard object answers to its singular as well as its plural: HubSpot resolves the path
+# segment through its object-type registry, so `/crm/v3/objects/deal` reaches the same records as
+# `/crm/v3/objects/deals`. Measured against api.hubapi.com on 2026-08-21: with a key that
+# authenticates but holds no CRM scopes, the type is resolved BEFORE the scope check, so a
+# recognized type — either spelling, and an objectTypeId like `0-3` — answers 403 MISSING_SCOPES
+# while an unrecognized word answers 400 `{"status": "error", "message": "Unable to infer object
+# type from: nonsuch"}`. Spelled out rather than pluralized by rule: `companies` is not `company`
+# plus an `s`, and a wrong guess would invent a type no portal has.
+_SINGULAR = {
+    "contact": "contacts",
+    "company": "companies",
+    "deal": "deals",
+    "ticket": "tickets",
+    "line_item": "line_items",
+    "product": "products",
+    "quote": "quotes",
+    "note": "notes",
+    "email": "emails",
+    "meeting": "meetings",
+    "call": "calls",
+    "task": "tasks",
+    "feedback_submission": "feedback_submissions",
+    # Measured the same way and on the same day as the plurals above. Only these singulars
+    # resolve: `appointment`, `course`, `listing` and `payment` answer 400 while their plurals
+    # answer 403, so the singular is not a spelling every standard type answers to.
+    "order": "orders",
+    "cart": "carts",
+    "subscription": "subscriptions",
+    "commerce_payment": "commerce_payments",
+    "invoice": "invoices",
+    "quote_template": "quote_templates",
+    "discount": "discounts",
+    "fee": "fees",
+    "tax": "taxes",
+    "deal_split": "deal_splits",
+    "lead": "leads",
+    "service": "services",
+    "user": "users",
+    "goal_target": "goal_targets",
+    "marketing_event": "marketing_events",
+    "campaign": "campaigns",
+    "communication": "communications",
+    "partner_client": "partner_clients",
+}
+_PLURAL = {plural: singular for singular, plural in _SINGULAR.items()}
+# The objectTypeId a standard object ALSO answers to: `/crm/v3/objects/0-3` is deals. These are the
+# thirteen pairings HubSpot publishes, each checked against api.hubapi.com on 2026-08-23 — every
+# one answers 403 MISSING_SCOPES exactly as its name does, while `0-6`, `0-9`, `0-12`, `0-41` and
+# `2-12345` answer 400 `Invalid object or event type id: <id>`, which is the message below.
+#
+# `0-<n>` is a much wider space than these thirteen: swept on 2026-08-24 and again on 2026-10-19,
+# every id from `0-1` to `0-165` resolves apart from eleven gaps, and of `0-166` to `0-700` on
+# 2026-10-19 eleven resolve (`0-410`, `0-420` to `0-422`, `0-500`, `0-580`, `0-600`, `0-620`,
+# `0-621`, `0-633` and `0-634`) -- so most of the space is internal types with no published name.
+# Only measured pairings are mapped, because a name Backlot cannot verify is a name it would be
+# inventing; an unmapped id stays a 400 rather than resolving to a guess.
+#
+# Three more are mapped from real's own answers rather than from that list (measured 2026-10-09
+# and 2026-10-15): `0-18`, `0-72` and `0-64` serve the same records as `communications`,
+# `deal_splits` and `quote_templates` on the listing, and `0-64` on a record, search and batch/read
+# too; `archived=true` on each id is the refusal its name gets, naming the same id; and the v4
+# associations route reads each id on either side as it reads the name.
+#
+# Thirteen more are mapped from real's 403s (measured 2026-10-19 with a key holding no scope on
+# them): `PATCH /crm/v3/objects/{type}/1` answered the same 403 MISSING_SCOPES on each id as on the
+# name below, byte for byte but for `correlationId`, and so did the listing where it was sent.
+# `0-101` answered as both `commerce_payments` and `payments`, and `0-35`, `0-130` and `0-131` as
+# `campaigns`, so they stay unmapped, as do `discounts`, `fees`, `taxes` and `postal_mail`, which
+# that key could not settle.
+#
+# A custom object is a `2-<n>`, and its records are addressed here by the name the corpus gave it.
+# HubSpot's own alias for one is `p_<name>` (or the fully qualified `p<portalId>_<name>`), but both
+# forms answer 400 `Unable to infer object type from: <name>` on a portal that does not hold that
+# custom object, so this key cannot show what an EXISTING custom object answers to. Reaching one by
+# `p_<name>` is therefore unimplemented rather than decided against.
+_TYPE_IDS = {
+    "0-1": "contacts",
+    "0-2": "companies",
+    "0-3": "deals",
+    "0-5": "tickets",
+    "0-7": "products",
+    "0-8": "line_items",
+    "0-14": "quotes",
+    "0-18": "communications",
+    "0-19": "feedback_submissions",
+    "0-27": "tasks",
+    "0-46": "notes",
+    "0-47": "meetings",
+    "0-48": "calls",
+    "0-49": "emails",
+    "0-53": "invoices",
+    "0-54": "marketing_events",
+    "0-64": "quote_templates",
+    "0-69": "subscriptions",
+    "0-72": "deal_splits",
+    "0-74": "goal_targets",
+    "0-115": "users",
+    "0-123": "orders",
+    "0-136": "leads",
+    "0-142": "carts",
+    "0-145": "partner_clients",
+    "0-162": "services",
+    "0-410": "courses",
+    "0-420": "listings",
+    "0-421": "appointments",
+}
+# The shape of an objectTypeId, for telling "an id I do not know" apart from "not a type at all":
+# HubSpot answers those two with different messages.
+_TYPE_ID = re.compile(r"\d+-\d+")
+
+# Every spelling of a standard object -> the one Backlot calls canonical (the API's plural).
+_CANONICAL = {name: name for name in _STANDARD_OBJECT_TYPES}
+_CANONICAL.update(_SINGULAR)
+_CANONICAL.update(_TYPE_IDS)
+
+
+# `_CANONICAL` keyed by each spelling in upper case, the form `_canonical` reads a segment in.
+_CANONICAL_UPPER = {spelling.upper(): name for spelling, name in _CANONICAL.items()}
+
+
+def _canonical(object_type: str) -> str | None:
+    """The canonical name of a standard object type, read in upper case as real reads the path
+    segment. Asked of api.hubapi.com (2026-09-30, 2026-10-12), `Contacts`, `CONTACT`, `Companies`
+    and `COMPANY` serve the type they spell, and so does a spelling whose upper case is a standard
+    one: `contact` followed by U+017F, the long s, upper-cases to `CONTACTS`, and `companies` with
+    U+0131, the dotless i, in place of its `i` to `COMPANIES`. The company spellings answered as
+    `companies` does on the listing, a record, search and batch/read. `tasks` with U+212A, the
+    Kelvin sign, in place of its `k` is `Unable to infer object type`, since that sign upper-cases
+    to itself. A custom object keeps its exact spelling: the portal measured holds no custom object
+    to ask for in another case."""
+    return _CANONICAL_UPPER.get(object_type.upper())
+
+
+def _aliases(object_type: str) -> list[str]:
+    """Every spelling of this object type — plural, singular and objectTypeId — with the one the
+    caller asked for first, so a corpus that states two of them keeps the caller's own.
+
+    A type outside the standard set is its own only spelling: a custom object is whatever the corpus
+    called it."""
+    canonical = _canonical(object_type)
+    if canonical is None:
+        return [object_type]
+    rest = [spelling for spelling in _CANONICAL if _CANONICAL[spelling] == canonical]
+    return [object_type] + [spelling for spelling in rest if spelling != object_type]
+
+
+def _resolve_type(request: Request, object_type: str) -> list[str] | None:
+    """Every stored spelling this object type's records may sit under, or None if HubSpot would not
+    recognize the type at all.
+
+    A corpus states an object type in whichever spelling it likes — ERB writes `notes`, a converted
+    dataset commonly writes `note` — and the records have to be reachable under the vendor's own
+    path either way. ALL the spellings, not the first one that exists: a portal has one `deals`
+    type, so a record `/objects/deal/{id}` serves cannot be one `/objects/deal` never lists, which
+    is what resolving to a single container did to a corpus that stated both.
+
+    Independent of the caller's ACL and of whether any record is visible: a standard type whose
+    every record the caller cannot read still exists, and still returns an empty page rather than
+    an error."""
+    conn = auth.conn(request)
+    names = _aliases(object_type)
+    if any(store.get_container(conn, "hubspot", name) is not None for name in names):
+        return names
+    canonical = _canonical(object_type)
+    return [canonical] if canonical else None
+
+
+def _unknown_type(object_type: str) -> JSONResponse:
+    """The 400 HubSpot answers a path segment it cannot resolve to a type with — measured, envelope
+    included: `status` and `message`, and no `category`."""
+    message = (
+        f"Invalid object or event type id: {object_type}"
+        if _TYPE_ID.fullmatch(object_type)
+        else f"Unable to infer object type from: {object_type}"
+    )
+    return JSONResponse(status_code=400, content={"status": "error", "message": message})
+
+
+def _resolve_cursor(request: Request, after: str | None):
+    """(record id, error) for an ``after`` cursor. A cursor that names no record is an error rather
+    than a silent restart — a client resuming with a stale cursor would otherwise re-read the whole
+    object type as though it were the first page.
+
+    An existence oracle, called out rather than closed: `_existing_id` is unscoped by ACL, so an
+    `after` naming a record the caller cannot see resolves (400 only for an id that names NOTHING),
+    while the same id as a `GET .../objects/{type}/{id}` path segment is 404 either way. So a caller
+    who knows an id is restricted can still learn it EXISTS by passing it as `after` and getting a
+    200 instead of a 400. Closing it is a deliberate change of its own — give `_resolve_cursor` a
+    `visible_ids` narrowing, like every other reader here."""
+    if not after:
+        return None, None
+    rid = _existing_id(request, after)
+    if rid is None:
+        return None, _error(400, f"Invalid 'after' cursor: {after}")
+    return rid, None
+
+
+# --------------------------------------------------------------------------- search filters
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _values_of(prop):
+    """A property may hold a list (our custom CRM properties do); a filter matches if ANY element
+    matches, which is how HubSpot treats multi-value properties."""
+    if isinstance(prop, list):
+        return [str(x) for x in prop]
+    return [str(prop)]
+
+
+# A token is a run of alphanumerics; `_` separates, so "audit_logging" holds the token "audit".
+_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+# Same class as a lookaround pair, so a needle matches only on token boundaries — equivalent to
+# testing membership in the haystack's token set, without having to build that set.
+_TOK = r"[^\W_]"
+# A needle token may carry `*`, which real reads as any run of token characters, the empty run
+# included (measured 2026-10-03 and 2026-10-05 on a contact named `Maria`: `Mar*`, `*ari*`,
+# `*ria`, `Maria*`, `M*a` and `M**a` find it, `Mar` and `?aria` do not).
+_NEEDLE_RE = re.compile(r"(?:[^\W_]|\*)+", re.UNICODE)
+
+
+def _tokens(s: str) -> set[str]:
+    return set(_TOKEN_RE.findall(s.lower()))
+
+
+def _wildcard_match(needle: str, token: str) -> bool:
+    """Whether `token` matches `needle`, where `*` stands for any run of characters.
+
+    Greedy with a single backtrack point, so it is linear in practice and O(len(needle) *
+    len(token)) at worst. A regex built from the needle backtracks polynomially on a needle with
+    many `*`, and the needle comes from the request."""
+    n = t = 0
+    star = mark = -1
+    while t < len(token):
+        if n < len(needle) and needle[n] == "*":
+            star, mark = n, t
+            n += 1
+        elif n < len(needle) and needle[n] == token[t]:
+            n += 1
+            t += 1
+        elif star != -1:
+            mark += 1
+            n, t = star + 1, mark
+        else:
+            return False
+    return needle[n:].strip("*") == ""
+
+
+def _needle_matcher(needle: str):
+    if "*" not in needle:
+        return re.compile(f"(?<!{_TOK}){re.escape(needle)}(?!{_TOK})").search
+    return lambda hay: any(_wildcard_match(needle, t) for t in _TOKEN_RE.findall(hay))
+
+
+@lru_cache(maxsize=512)
+def _token_patterns(target: str) -> tuple:
+    """One matcher per token in the needle, each called with the lowercased haystack.
+
+    Scanning a large object type called this once per row with the same needle, and tokenizing the
+    whole haystack to test a couple of needle tokens: both are wasted. Compiling per needle (cached)
+    and searching the haystack lets a miss bail on the first absent token instead of building a full
+    token set for every row. A needle token with `*` does tokenize the haystack, to match token by
+    token. A token that is only `*` matches any token, so it asks only that the value has one:
+    `*` alone found the two contacts with a `jobtitle` and none of the three without (measured
+    2026-10-05)."""
+    needles = set(_NEEDLE_RE.findall(target.lower()))
+    return tuple(_needle_matcher(t) for t in needles)
+
+
+# The thirteen filter operators, in the order real's refusal lists them (the same order on
+# 2026-09-30 and 2026-10-06).
+_OPERATORS = (
+    "IN",
+    "NOT_HAS_PROPERTY",
+    "LT",
+    "EQ",
+    "GT",
+    "NOT_IN",
+    "GTE",
+    "CONTAINS_TOKEN",
+    "HAS_PROPERTY",
+    "LTE",
+    "NOT_CONTAINS_TOKEN",
+    "BETWEEN",
+    "NEQ",
+)
+# Real reads "0" to "12" as a position in its own list of the operators: "6" is refused as BETWEEN
+# without a `highValue`, while "13" and "01" are refused as no operator at all (measured
+# 2026-10-06). That list's order is not modelled, so such a filter is served and matches nothing.
+_OPERATOR_INDEXES = frozenset(str(i) for i in range(len(_OPERATORS)))
+# What Java's `String.trim` strips from both ends, which real does to an operator before reading
+# it: `EQ` after a space, a tab or a U+0001 still reads as `EQ`, after a U+00A0 or before a U+2003
+# it does not (measured 2026-10-06).
+_TRIM = "".join(map(chr, range(0x21)))
+_WS = re.compile(r"[ \t\n\r]*")
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+
+
+def _operator(f: dict):
+    return (f.get("operator") or "EQ").strip(_TRIM)
+
+
+def _token_span(raw: bytes, path: tuple) -> tuple[str, int, int]:
+    """The decoded body and the start/end offsets of its value at `path`.
+
+    Walk parsed values, so braces in strings or nested objects do not end a value early. A key
+    repeated in an object resolves to its last occurrence, the one `json.loads` keeps.
+    """
+    encoding = json.detect_encoding(raw)
+    if encoding == "utf-8-sig":
+        encoding = "utf-8"
+    text = raw.decode(encoding, "surrogatepass")
+    decoder = json.JSONDecoder()
+    pos = _WS.match(text, 1 if text.startswith("\ufeff") else 0).end()
+    for step in path:
+        pos = _WS.match(text, pos + 1).end()
+        if isinstance(step, int):
+            for _ in range(step):
+                pos = _WS.match(text, decoder.raw_decode(text, pos)[1]).end()
+                pos = _WS.match(text, pos + 1).end()
+            continue
+        found = pos
+        while text[pos] != "}":
+            key, pos = decoder.raw_decode(text, pos)
+            pos = _WS.match(text, _WS.match(text, pos).end() + 1).end()
+            if key == step:
+                found = pos
+            pos = _WS.match(text, decoder.raw_decode(text, pos)[1]).end()
+            if text[pos] == ",":
+                pos = _WS.match(text, pos + 1).end()
+        pos = found
+    return text, pos, decoder.raw_decode(text, pos)[1]
+
+
+def _token_at(raw: bytes, path: tuple) -> tuple[int, int]:
+    """Where the value at `path` starts in the JSON body `raw`, as real reports a position: a
+    1-based line and a 1-based column counted in UTF-8 bytes, so `ééé` before the value moves it
+    six columns and a CRLF line ending none (measured 2026-10-06), a lone CR is a line break and a
+    byte-order mark three columns of line 1 (2026-10-13). A key the body repeats resolves to its
+    last occurrence, the one `json.loads` keeps."""
+    text, pos, _ = _token_span(raw, path)
+    return _position(text, pos)
+
+
+def _closing_at(raw: bytes, path: tuple) -> tuple[int, int]:
+    """The closing brace of the object at `path`, in the same coordinates as `_token_at`."""
+    text, _, end = _token_span(raw, path)
+    return _position(text, end - 1)
+
+
+def _position(text: str, pos: int) -> tuple[int, int]:
+    """The offset `pos` into the decoded body `text` as `_token_at` reports a position."""
+    line_start = 0
+    line = 1
+    for m in _LINE_BREAK_RE.finditer(text[:pos]):
+        line_start = m.end()
+        line += 1
+    column = len(text[line_start:pos].encode("utf-8", "surrogatepass")) + 1
+    return line, column
+
+
+# A JSON string, or one of the three number tokens `json.loads` reads and JSON does not have. A
+# string is matched so that a token spelled inside one is passed over.
+_NON_STANDARD_NUMBER = re.compile(r'"(?:[^"\\]|\\.)*"|-?Infinity|NaN')
+
+
+def _non_standard_number(raw: bytes) -> tuple[tuple[int, int], JSONResponse] | tuple[None, None]:
+    """Where the first `NaN`, `Infinity` or `-Infinity` in a POST body starts, and real's 400 for
+    it; `(None, None)` when the body holds none.
+
+    Measured against api.hubapi.com on 2026-10-12 and 2026-10-13, on `batch/read` and `search`: real
+    refuses the token wherever it stands, in a member it does not read and as the whole body too,
+    names it with its sign, and gives the column just past it, in an envelope with no `category`. It
+    reads the body in order and stops at the first value it cannot read, so a value
+    `_refuse_a_batch_read_shape` or `_refuse_an_operator` refuses is named instead when it starts
+    ahead of the token (`{"inputs":[5,NaN]}` names the `5`, `{"inputs":[NaN,5]}` the token); both
+    take the token's start as `before`. A byte that does not decode in the body's encoding stops
+    real too, with a 400 of its own that this router does not send, so only the text ahead of the
+    first such byte is scanned: a token there is named, and a body with none is left to the route.
+    `json.loads` reads the three as floats, so without this the routes answer for a float there."""
+    encoding = json.detect_encoding(raw)
+    if encoding == "utf-8-sig":
+        encoding = "utf-8"
+    try:
+        text = raw.decode(encoding, "surrogatepass")
+    except UnicodeDecodeError as e:
+        # `e.start` counts from past a UTF-8 byte-order mark, as `e.object` does and `raw` does not
+        text = e.object[: e.start].decode(encoding, "surrogatepass")
+    for found in _NON_STANDARD_NUMBER.finditer(text):
+        token = found[0]
+        if token.startswith('"'):
+            continue
+        line, column = _position(text, found.end())
+        return _position(text, found.start()), JSONResponse(
+            status_code=400,
+            content={
+                "status": "error",
+                "message": f"Invalid input JSON on line {line}, column {column}: Non-standard "
+                f"token '{token}': enable `JsonReadFeature.ALLOW_NON_NUMERIC_NUMBERS` to allow",
+            },
+        )
+    return None, None
+
+
+def _ahead(raw: bytes, path: tuple, before: tuple[int, int] | None) -> bool:
+    """Whether the value at `path` starts ahead of `before`, as every value does when `before` is
+    None."""
+    return before is None or _token_at(raw, path) < before
+
+
+def _refuse_an_operator(
+    raw: bytes, body: dict, before: tuple[int, int] | None = None
+) -> JSONResponse | None:
+    """Real's 400 for the first filter, in body order, whose operator it cannot read, or None.
+
+    An operator that trims to nothing is named by its path in the body; one that trims to anything
+    but a name in `_OPERATORS` or an index into it is named by where it starts (`_token_at`). Real
+    reads the body in order and stops at the first operator of either kind, an unreadable one
+    included when the filter repeats `operator` with a readable one after it. It reads an integer
+    operator as an index too, answers a boolean, float, object or array operator with a different
+    400, and refuses a filter with no operator. This router models none of those cases. `before` is
+    where `_non_standard_number` found a token, and an operator from there on is left to it."""
+    groups = body.get("filterGroups")
+    for i, group in enumerate(groups if isinstance(groups, list) else ()):
+        if not isinstance(group, dict):
+            continue
+        filters = group.get("filters")
+        for j, f in enumerate(filters if isinstance(filters, list) else ()):
+            if not isinstance(f, dict) or not isinstance(f.get("operator"), str):
+                continue
+            op = f["operator"].strip(_TRIM)
+            if op in _OPERATORS or op in _OPERATOR_INDEXES:
+                continue
+            path = ("filterGroups", i, "filters", j, "operator")
+            if not _ahead(raw, path, before):
+                return None
+            if op == "":
+                return _error(
+                    400,
+                    "Invalid input JSON: unable to deserialize field "
+                    f'"filterGroups[{i}].filters[{j}].operator". Invalid value: ',
+                )
+            line, column = _token_at(raw, path)
+            return _error(
+                400,
+                f"Invalid input JSON on line {line}, column {column}: "
+                f"Enum type must be one of: [{', '.join(_OPERATORS)}]",
+            )
+    return None
+
+
+def _java_double(x: float) -> str:
+    """``x`` as real echoes it, in the form of Java's `Double.toString`: plain from 10^-3 up to
+    10^7, and otherwise with one digit before the point (`1.0E7`, `1.23456789125E8`, `1.0E-4`)."""
+    if x == 0 or 1e-3 <= abs(x) < 1e7:
+        return repr(x)
+    if abs(x) == float("inf"):
+        return "Infinity" if x > 0 else "-Infinity"
+    digits = repr(abs(x)).split("e")[0].replace(".", "").strip("0")
+    mantissa, exponent = format(x, f".{max(len(digits) - 1, 1)}e").split("e")
+    return f"{mantissa}E{int(exponent)}"
+
+
+def _not_a_list(value) -> str:
+    """Real's text for a batch/read member it reads as a list when the body holds something else
+    there, naming the JSON value it found."""
+    if isinstance(value, bool):
+        kind, token = "Boolean", "VALUE_TRUE" if value else "VALUE_FALSE"
+    elif isinstance(value, int):
+        kind, token = "Integer", "VALUE_NUMBER_INT"
+    elif isinstance(value, float):
+        kind, token = "Floating-point", "VALUE_NUMBER_FLOAT"
+    elif isinstance(value, str):
+        kind, token = "String", "VALUE_STRING"
+    else:
+        kind, token = "Object", "START_OBJECT"
+    return f"Cannot deserialize value of type <>` from {kind} value (token `JsonToken.{token}`)"
+
+
+def _not_an_input(item) -> str:
+    """Real's text for an element of `inputs` that is an array, a boolean or a number. For an
+    integer it names the narrowest of Java's int, long and BigInteger that holds the value."""
+    if isinstance(item, list):
+        return "Cannot deserialize value of type  from Array value (token `JsonToken.START_ARRAY`)"
+    if isinstance(item, bool):
+        arg, shown = "boolean/Boolean", f"boolean value ({str(item).lower()})"
+    elif isinstance(item, float):
+        arg, shown = "double/Double", f"Number value ({_java_double(item)})"
+    elif -(2**31) <= item < 2**31:
+        arg, shown = "int/Int", f"Number value ({item})"
+    elif -(2**63) <= item < 2**63:
+        arg, shown = "long/Long", f"Number value ({item})"
+    else:
+        arg, shown = "BigInteger", f"Number value ({item})"
+    return (
+        "Cannot construct instance of  (although at least one Creator exists): "
+        f"no {arg}-argument constructor/factory method to deserialize from {shown}"
+    )
+
+
+def _invalid_at(raw: bytes, path: tuple, text: str) -> JSONResponse:
+    line, column = _token_at(raw, path)
+    return _error(400, f"Invalid input JSON on line {line}, column {column}: {text}")
+
+
+def _refuse_a_batch_read_shape(
+    raw: bytes, body: dict, before: tuple[int, int] | None = None
+) -> JSONResponse | None:
+    """Real's 400 for a batch/read body it cannot read, or None. Measured against api.hubapi.com on
+    2026-10-09, 2026-10-11 and 2026-10-12: real reads `inputs`, `properties` and
+    `propertiesWithHistory` in body order and stops at the first that is neither null nor a list, or
+    at the first element of `inputs` that is neither an object nor a string, naming where that value
+    starts. An object or array in an input's `id` or either properties list is named where it
+    starts too. A missing or null `id` is refused at the input's closing brace. A string
+    `properties` or `propertiesWithHistory` is echoed trimmed (`_TRIM`), and one that trims to
+    nothing is named by its field alone. A null element of either properties list, and a null
+    element of `inputs`, are deferred until after the other value refusals. Then `properties`
+    is named first, followed by `propertiesWithHistory`, then a null input, whatever their order
+    in the body (measured 2026-10-18). A properties element is named at the body's closing brace;
+    a null input's envelope has no `category`. With a `before` from `_non_standard_number`, a
+    refusal from there on and the deferred null elements are left to the token."""
+    null_input = False
+    null_properties = set()
+    for key, value in body.items():
+        if key not in ("inputs", "properties", "propertiesWithHistory") or value is None:
+            continue
+        if not isinstance(value, list):
+            if not _ahead(raw, (key,), before):
+                return None
+            if key == "inputs" or not isinstance(value, str):
+                return _invalid_at(raw, (key,), _not_a_list(value))
+            if not value.strip(_TRIM):
+                return _error(
+                    400, f'Invalid input JSON: unable to deserialize field "{key}". Invalid value: '
+                )
+            return _invalid_at(
+                raw,
+                (key,),
+                "Cannot construct instance of  (although at least one Creator exists): no "
+                "String-argument constructor/factory method to deserialize from String value "
+                f"('{value.strip(_TRIM)}')",
+            )
+        for i, item in enumerate(value):
+            path = (key, i)
+            if key == "inputs":
+                if item is None:
+                    null_input = True
+                    continue
+                if not isinstance(item, (str, dict)):
+                    if not _ahead(raw, path, before):
+                        return None
+                    return _invalid_at(raw, path, _not_an_input(item))
+                if isinstance(item, str):
+                    continue
+                if item.get("id") is None:
+                    position = _closing_at(raw, path)
+                    if before is not None and position >= before:
+                        return None
+                    line, column = position
+                    return _error(
+                        400,
+                        f"Invalid input JSON on line {line}, column {column}. "
+                        "Some required fields were not set: [id]",
+                    )
+                item = item["id"]
+                path += ("id",)
+            elif item is None:
+                null_properties.add(key)
+                continue
+            if isinstance(item, (dict, list)):
+                if not _ahead(raw, path, before):
+                    return None
+                kind = "Object" if isinstance(item, dict) else "Array"
+                return _invalid_at(
+                    raw,
+                    path,
+                    f"Cannot deserialize value of type  from {kind} value "
+                    f"(token `JsonToken.START_{kind.upper()}`)",
+                )
+    if before is None:
+        for key in ("properties", "propertiesWithHistory"):
+            if key in null_properties:
+                line, column = _closing_at(raw, ())
+                return _error(
+                    400, f"Invalid input JSON on line {line}, column {column}: {key} element"
+                )
+        if null_input:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "message": "Input IDs must be non-null."},
+            )
+    return None
+
+
+def _hubspot_fold(value: str) -> str:
+    """A string property as a search filter compares it: in NFKC, folded as Lucene's
+    `ASCIIFoldingFilter` folds it (:mod:`backlot.ascii_folding`), then in lower case. Read off
+    real's answers; the vendor does not say which analyzer its search runs.
+
+    Measured against api.hubapi.com on 2026-10-16 and 2026-10-25, ``firstname EQ`` against
+    contacts stored as ``Maria``, ``Brian``, ``bob`` and ``cara``. Each letter the table folds that
+    was sent matched the letter it folds to: ``MARÍA``, ``MARİA``, ``marıa``, ``maʀia``, ``BØB``,
+    ``bᴏb``, ``ƀob``, ``ʙob``, ``Mɐria``, ``Məria``, ``bɔb``, ``Briaŋ``, ``ɯaria``, ``ᴄara``,
+    ``ȼara``, ``MarƗa`` and ``Maɍia`` among them. So did each that NFKC takes to one, fullwidth
+    ``ＭＡＲＩＡ``, ``Mªria``, ``bºb``, ``bⓞb``, ``Marⅰa``, ``Marℹa`` and ``ℳaria``, and an acute or a
+    diaeresis NFKC composes with the letter before it, ``maria`` + U+0301 and ``bo`` + U+0308 +
+    ``b``. ``Mɑria`` (U+0251), ``Marɩa`` (U+0269) and ``bᴑb`` (U+1D11), which the table leaves, did
+    not, nor did a Greek capital iota, a Cyrillic ``о`` or ``і``, a mark NFKC leaves on its own
+    (``b`` + U+0302 + ``ob``, ``bob`` + U+0308) or a value whose spaces differ. ``IN`` and ``NEQ``
+    compare the same way; an enumeration property does not fold at all, which its caller decides.
+    """
+    text = unicodedata.normalize("NFKC", str(value))
+    return text.translate(ascii_folding.TABLE).lower()
+
+
+def _match_one(prop, f: dict) -> bool:
+    op = _operator(f)
+    present = prop is not None
+    if op == "HAS_PROPERTY":
+        return present
+    if op == "NOT_HAS_PROPERTY":
+        return not present
+    if not present:
+        # Of the operators below, a record without the property matches only the three negative
+        # ones: real includes it under NEQ, NOT_IN and NOT_CONTAINS_TOKEN and leaves it out under
+        # EQ, IN, CONTAINS_TOKEN, BETWEEN, LT, LTE, GT and GTE, measured against api.hubapi.com on
+        # 2026-10-05 and 2026-10-06.
+        return op in ("NEQ", "NOT_IN", "NOT_CONTAINS_TOKEN")
+    target = f.get("value")
+    cands = _values_of(prop)
+
+    # Real compares a value with no regard to case, except on an enumeration property, which it
+    # compares exactly: "When filtering for an enumeration property, search is case-sensitive for
+    # all filter operators" (the search guide). Measured against api.hubapi.com: `firstname`,
+    # `name` and `domain` matched in any case on 2026-10-09 and 2026-10-16, and on 2026-10-16
+    # `lifecyclestage EQ LEAD`, `dealstage EQ APPOINTMENTSCHEDULED` and `pipeline EQ DEFAULT`
+    # answered nothing where the lower-case values matched. The four below are the enumerations
+    # (`/crm/v3/properties`, 2026-10-16) among the properties the bundled records carry. A string
+    # property is compared through :func:`_hubspot_fold`.
+    exact = f.get("propertyName") in {"lifecyclestage", "dealstage", "pipeline", "industry"}
+    fold = str if exact else _hubspot_fold
+    if op in ("EQ", "NEQ"):
+        hit = any(fold(c) == fold(str(target)) for c in cands)
+        return hit if op == "EQ" else not hit
+    if op in ("IN", "NOT_IN"):
+        wanted = {fold(str(v)) for v in (f.get("values") or [])}
+        hit = any(fold(c) in wanted for c in cands)
+        return hit if op == "IN" else not hit
+    if op in ("CONTAINS_TOKEN", "NOT_CONTAINS_TOKEN"):
+        pats = _token_patterns(str(target or ""))
+        hit = bool(pats) and any(all(match(c.lower()) for match in pats) for c in cands)
+        return hit if op == "CONTAINS_TOKEN" else not hit
+    if op == "BETWEEN":
+        # Numeric when all three parse as numbers, else lexicographic — the same fallback LT/GT
+        # use. Without it an ISO-8601 range returns nothing while `GT` on the same property works,
+        # which bites Backlot's own `hs_timestamp` values.
+        hi_raw = f.get("highValue")
+        lo_n, hi_n = _num(target), _num(hi_raw)
+        for c in cands:
+            c_n = _num(c)
+            if None not in (lo_n, hi_n, c_n):
+                if lo_n <= c_n <= hi_n:
+                    return True
+            elif str(target) <= c <= str(hi_raw):
+                return True
+        return False
+    if op in ("LT", "LTE", "GT", "GTE"):
+        # numeric when both sides parse as numbers, else a string comparison — HubSpot property
+        # types are not declared to Backlot, so the values decide.
+        t_num = _num(target)
+        for c in cands:
+            c_num = _num(c)
+            a, b = (c_num, t_num) if c_num is not None and t_num is not None else (c, str(target))
+            if (
+                (op == "LT" and a < b)
+                or (op == "LTE" and a <= b)
+                or (op == "GT" and a > b)
+                or (op == "GTE" and a >= b)
+            ):
+                return True
+        return False
+    return False
+
+
+def _sorted(rows, sorts):
+    """Apply `sorts` (first entry wins, as HubSpot documents). Numeric when every value on that
+    property parses as a number, else lexicographic — Backlot is not told property types."""
+    if not sorts:
+        return rows
+    spec = sorts[0] if isinstance(sorts, list) and sorts else None
+    if not isinstance(spec, dict) or not spec.get("propertyName"):
+        return rows
+    name = spec["propertyName"]
+    # Decorate once: the properties JSON is parsed per row here, and re-parsing it inside the sort
+    # key would double that over the whole match set (15k+ rows at the scale measured).
+    decorated = [(_props(r).get(name), r) for r in rows]
+    vals = [v for v, _ in decorated]
+    numeric = any(v is not None for v in vals) and all(
+        _num(v) is not None for v in vals if v is not None
+    )
+
+    def key(pair):
+        v = pair[0]
+        if v is None:  # absent sorts last in both directions
+            return (1, 0.0 if numeric else "")
+        return (0, _num(v) if numeric else str(v))
+
+    decorated.sort(key=key, reverse=str(spec.get("direction", "ASCENDING")).upper() == "DESCENDING")
+    return [r for _, r in decorated]
+
+
+def _ascii_scalar(v) -> str | None:
+    """A value usable in a substring pre-filter: stored `properties` JSON is written with
+    `json.dumps` defaults, so non-ASCII lands escaped as \\uXXXX and a raw needle would not be
+    found — which for a *necessary* condition would wrongly drop real matches."""
+    if not isinstance(v, str) or not v or not v.isascii():
+        return None
+    return v if '"' not in v and "\\" not in v else None
+
+
+def _sql_prefilter(body: dict):
+    """A SQL condition every match must satisfy, or None.
+
+    Only a single filter group qualifies: within one group the filters are AND-ed, so each one is
+    individually necessary. Across groups they are OR-ed and no single filter has to hold. Python
+    stays the authority on what actually matches — this only shrinks what Python has to look at.
+    """
+    groups = body.get("filterGroups") or []
+    if len(groups) != 1 or (body.get("query") or "").strip():
+        return None
+    frags, params = [], []
+    for f in groups[0].get("filters") or []:
+        if not isinstance(f, dict) or not f.get("propertyName"):
+            return None
+        name, op = f["propertyName"], _operator(f)
+        if not name.isascii() or not name.replace("_", "").isalnum():
+            return None  # keep the JSON path a literal we can trust
+        path = f"$.{name}"
+        if op == "HAS_PROPERTY":
+            frags.append("json_extract(properties, ?) IS NOT NULL")
+            params.append(path)
+        elif op in ("EQ", "IN", "CONTAINS_TOKEN"):
+            # A substring of the properties text, whether the value is a scalar or a list. An
+            # ascii needle also keeps a row whose JSON holds a `\u` escape: accent folding matches
+            # that stored value, and the escape does not contain the needle. `_match_one` decides
+            # those rows. A row with neither the needle nor an escape cannot match.
+            needles = [f.get("value")] if op != "IN" else list(f.get("values") or [])
+            if op == "CONTAINS_TOKEN":
+                needles = list(_tokens(str(f.get("value") or "")))
+            vals = [_ascii_scalar(v) for v in needles]
+            if not vals or any(v is None for v in vals):
+                return None
+            needle = (
+                "(instr(lower(properties), lower(?)) > 0 OR instr(properties, char(92) || 'u') > 0)"
+            )
+            if op == "IN":
+                frags.append("(" + " OR ".join([needle] * len(vals)) + ")")
+            else:
+                frags += [needle] * len(vals)
+            params += vals
+        # every other operator (NEQ/NOT_*/comparisons/BETWEEN) has no safe necessary condition here
+    return (" AND ".join(frags), params) if frags else None
+
+
+def _matches(row, body: dict) -> bool:
+    """``filterGroups`` are OR-ed; the ``filters`` inside one group are AND-ed. A free-text
+    ``query`` additionally has to hit the record's text."""
+    q = (body.get("query") or "").strip().lower()
+    if q and q not in f"{row['title']} {row['content']}".lower():
+        return False
+    groups = body.get("filterGroups") or []
+    if not groups:
+        return True
+    props = _props(row)
+    return any(
+        all(_match_one(props.get(f.get("propertyName")), f) for f in (g.get("filters") or []))
+        for g in groups
+    )
+
+
+def _bearer_credential(request: Request) -> str | None:
+    """The key from `Authorization: Bearer <key>`: the scheme in that case, one space, and a key
+    with no whitespace in it. Space or tab around the whole value is not part of it.
+
+    `auth.bearer_token` reads the scheme in any case and any run of whitespace after it, and takes
+    GitHub's `token <t>` as well. HubSpot does not: measured against api.hubapi.com on 2026-09-30
+    with a valid key, `bearer <key>`, `Bearer  <key>` (two spaces), `Bearer <key> x`,
+    `Basic Zm9vOmJhcg==` and the bare key were each answered with the INVALID_AUTHENTICATION 401
+    where `Bearer <key>` is served. On 2026-10-09 `BEARER <key>`, a tab after the scheme and
+    `token <key>` were the 401 too, and a space or tab before or after `Bearer <key>` was served.
+    """
+    scheme, _, key = (request.headers.get("authorization") or "").strip(" \t").partition(" ")
+    if scheme == "Bearer" and key and not any(c.isspace() for c in key):
+        return key
+    return None
+
+
+def _caller(request: Request) -> Caller | None:
+    return auth.acl(request).resolve(_bearer_credential(request))
+
+
+#: The HubSpot baseline's ``missing`` operations (``backlot.published``): what HubSpot publishes
+#: that no route here serves, its CRM writes and the v4 association `batch/read` among them.
+_PUBLISHED_NOT_SERVED = published.not_served("hubspot")
+
+
+#: The scopes real's 403 lists for a write on each object type, in its order. Measured against
+#: api.hubapi.com on 2026-10-18 with a service key: `PATCH` and `DELETE` on
+#: `/crm/v3/objects/{type}/1` answered each list the same on every request, for `contact`,
+#: `CONTACTS` and `0-1` as for `contacts`. That key passes the scope check on `tickets`, `notes`,
+#: `tasks`, `calls`, `emails`, `meetings`, `line_items` and `products`, and no other standard type
+#: was sent, so no other type's list is measured.
+_WRITE_SCOPES = {
+    "contacts": [
+        "crm.schemas.contacts.write",
+        "crm.objects.contacts.write",
+        "crm.objects.contacts.sensitive.write.v2",
+        "crm.objects.contacts.highly_sensitive.write.v2",
+    ],
+    "companies": [
+        "crm.objects.companies.write",
+        "crm.schemas.companies.write",
+        "crm.objects.companies.highly_sensitive.write.v2",
+        "crm.objects.companies.sensitive.write.v2",
+    ],
+    "deals": [
+        "crm.objects.deals.write",
+        "crm.schemas.deals.write",
+        "crm.objects.deals.sensitive.write.v2",
+        "crm.objects.deals.highly_sensitive.write.v2",
+    ],
+    "quotes": ["crm.schemas.quotes.write", "crm.objects.quotes.write", "cpq.quotes.write"],
+    "orders": [
+        "crm.schemas.orders.write",
+        "crm.objects.orders.write",
+        "crm.pipelines.orders.write",
+    ],
+}
+
+_RECORD_PATH = re.compile(r"/crm/v3/objects/([^/]+)/([^/]+)")
+# The keyed writes real answers ahead of their operation, each with the object types it names.
+_V3_CREATE_OR_BATCH_WRITE = re.compile(
+    r"/crm/v3/objects/([^/]+)(?:/batch/(?:archive|create|update|upsert))?"
+)
+_MERGE_PATH = re.compile(r"/crm/v3/objects/([^/]+)/merge")
+_RECORD_ASSOCIATION_PATH = re.compile(
+    r"/crm/v4/objects/([^/]+)/[^/]+/associations/(?:default/)?([^/]+)/[^/]+"
+)
+_ASSOCIATION_BATCH_WRITE = re.compile(
+    r"/crm/v4/associations/([^/]+)/([^/]+)/batch/"
+    r"(?:archive|associate/default|create|labels/archive)"
+)
+_HIGH_USAGE_REPORT = re.compile(r"/crm/v4/associations/usage/high-usage-report/([^/]+)")
+
+#: The order real's 403 lists two types' scopes in on a v4 association write, whichever side of the
+#: path each is on: all 25 ordered pairs of these on `batch/create` answered so on 2026-10-25.
+_PAIR_ORDER = ("contacts", "companies", "deals", "orders", "quotes")
+
+# A Java `int`, as `Integer.parseInt` reads one: a sign, then decimal digits. `parseInt` takes the
+# digits of other scripts too, as `\d` and `int` do here; `١` (U+0661) is the one sent to real.
+_JAVA_INT = re.compile(r"[+-]?\d+")
+
+
+def _missing_scopes(scopes: list[str]) -> JSONResponse:
+    """Real's 403 for a write the key has no scope for. Its body also carries a `correlationId`,
+    after `message`, which this one leaves out."""
+    return JSONResponse(
+        status_code=403,
+        content={
+            "status": "error",
+            "message": "This app hasn't been granted all required scopes to make this call. "
+            "Read more about required scopes here: https://developers.hubspot.com/scopes.",
+            "errors": [
+                {
+                    "message": "One or more of the following scopes are required.",
+                    "context": {"requiredGranularScopes": scopes},
+                }
+            ],
+            "links": {"scopes": "https://developers.hubspot.com/scopes"},
+            "category": "MISSING_SCOPES",
+        },
+    )
+
+
+def _bare_error(status: int, content: dict) -> JSONResponse:
+    """One of real's errors with no `category`: `status`, then ``content``, `message` first. Real's
+    also carries a `correlationId`, after `message`, which this one leaves out."""
+    return JSONResponse(status_code=status, content={"status": "error", **content})
+
+
+def _java_int(value: str) -> int | None:
+    """``value`` as `Integer.parseInt` reads it, or None where that throws. That parse reads one
+    UTF-16 unit at a time, so a digit past U+FFFF is two units and no digit to it, and reads any
+    number of leading zeros, where `int` refuses a string of more than 4,300 digits. Real answered
+    U+1D7CF and `1` 5,000 times with the parse 400, and `0` 4,400 times then `7` as `7`, on
+    2026-10-26."""
+    if not _JAVA_INT.fullmatch(value) or max(map(ord, value)) > 0xFFFF:
+        return None
+    number = 0
+    for digit in value.lstrip("+-"):
+        number = number * 10 + int(digit)
+        if number > 2**31:
+            return None
+    number = -number if value[0] == "-" else number
+    return number if number < 2**31 else None
+
+
+def is_an_unserved_operation(method: str, path: str) -> bool:
+    """Whether ``method`` on the `/hubspot` ``path`` is in :data:`_PUBLISHED_NOT_SERVED`, the path
+    read as ``backlot.routers.github.is_an_unserved_operation`` reads one."""
+    return published.includes(_PUBLISHED_NOT_SERVED, method, path.removeprefix("/hubspot"))
+
+
+async def refuse_an_unserved_operation(request: Request) -> JSONResponse | None:
+    """The INVALID_AUTHENTICATION 401 for an operation of :data:`_PUBLISHED_NOT_SERVED` sent with no
+    key or one that does not resolve, as a served route refuses it before running. With a key that
+    resolves, a write is refused as real refuses it for this key, which may write none of
+    :data:`_WRITE_SCOPES`' types, and goes on to the router otherwise: its 404 or 405 stands for an
+    operation Backlot cannot run. Measured against api.hubapi.com on 2026-10-18, 2026-10-25 and
+    2026-10-26 with a service key, real checks in this order: the 415 (`text/plain`, or a body with
+    no `Content-Type`), the credential, the object types in the path (:func:`_unknown_type`, on
+    either side of a v4 pair), the body, and then the scopes. The body is a 400 where it is empty,
+    `null`, doesn't parse (`{`) or doesn't fit the operation (`{}` on `merge`, which names
+    `primaryObjectId` and `objectIdToMerge` as required, or an object where `PUT` on a record's
+    association takes a list), and the answer below where none is sent and the `Content-Type` is
+    absent or blank (empty, spaces or a tab); `PUT` on `…/associations/default/…` reads no body
+    but for the 415. The 415 and those 400s belong with request bodies, so a request sent with a
+    body or a `Content-Type` that isn't blank goes on to the scopes here, as `{` does.
+
+    - `PATCH` and `DELETE` on a record, and `POST` on `merge`: the 403 naming the type's scopes.
+      The record is not looked up first: `1` names no contact and was the 403.
+    - `POST` creating a record or on `batch/archive`, `batch/create`, `batch/update` or
+      `batch/upsert`: the same 403, and the 400 `The request body may not be null` for a request
+      with no body and no `Content-Type`, whatever the type: `tickets`, which the key may write,
+      was that 400 too.
+    - `DELETE` and `PUT` on a record's association, `default` or not: the 403 naming the first
+      type's scopes, whatever the second type is.
+    - `POST` on a v4 association batch write other than `batch/read`, which is a read the key is
+      allowed: the 403 naming both types' scopes, one after the other in :data:`_PAIR_ORDER`, or a
+      type's once when both are the same type; a 500 for a request with no body and no
+      `Content-Type`, `contacts/tickets` and `tickets/contacts` included. A pair with a type
+      outside :data:`_WRITE_SCOPES` and a body goes on to the operation: real answered
+      `contacts/tickets` with an empty `inputs` with a 201.
+    - `high-usage-report`: the 400 real answers an id that names no user, which every id is here
+      since Backlot serves no HubSpot user, ahead of the body. It names the id as `Integer.parseInt`
+      reads it (:func:`_java_int`; `+1`, `01` and `١` are `1`), and is
+      `Unable to parse value for path parameter: userId` where that parse throws. Real doesn't say
+      which parse it uses; that one matches its answers to the 18 ids sent on 2026-10-25.
+
+    Measured against api.hubapi.com on 2026-09-28 with no `Authorization` header and with
+    `Bearer nope`: `POST /crm/v3/objects/contacts`, `PATCH` and `DELETE`
+    `/crm/v3/objects/contacts/abc123` and `POST /crm/v3/objects/contacts/batch/create` each answered
+    the 401 a served route answers, where `GET /crm/v3/nonexistent-xyz`, which HubSpot does not
+    publish, was a 404 with no key, so only the baseline's operations are refused. On 2026-10-19
+    every other operation the baseline lists answered the same 401 both ways, the v4 association
+    writes and `batch/read` among them, and so did `PATCH` on `zzz/1` and `DELETE` on `2-999/1`,
+    whose types real can't resolve.
+    """
+    if not is_an_unserved_operation(request.method, request.scope["path"]):
+        return None
+    path = request.scope["path"].removeprefix("/hubspot")
+    if _caller(request) is None:
+        return _error(401, "Authentication credentials not found.", "INVALID_AUTHENTICATION")
+    report = _HIGH_USAGE_REPORT.fullmatch(path)
+    if report:
+        user_id = _java_int(report[1])
+        if user_id is None:
+            message = "Unable to parse value for path parameter: userId"
+        else:
+            message = f"This is not a valid userId ({user_id}) for your portal "
+        return _bare_error(400, {"message": message})
+    # Each write: the types its path names, how many of them its 403 names, and its answer to a
+    # request with no body and no `Content-Type`.
+    if request.method in ("PATCH", "DELETE") and (match := _RECORD_PATH.fullmatch(path)):
+        types, scoped, no_body = [match[1]], 1, None
+    elif request.method == "POST" and (match := _MERGE_PATH.fullmatch(path)):
+        types, scoped, no_body = [match[1]], 1, None
+    elif request.method == "POST" and (match := _V3_CREATE_OR_BATCH_WRITE.fullmatch(path)):
+        null = {"message": "validation error", "errors": ["The request body may not be null"]}
+        types, scoped, no_body = [match[1]], 1, (400, null)
+    elif match := _RECORD_ASSOCIATION_PATH.fullmatch(path):
+        types, scoped, no_body = [match[1], match[2]], 1, None
+    elif request.method == "POST" and (match := _ASSOCIATION_BATCH_WRITE.fullmatch(path)):
+        types, scoped, no_body = [match[1], match[2]], 2, (500, {"message": "internal error"})
+    else:
+        return None
+    for object_type in types:
+        if _resolve_type(request, object_type) is None:
+            return _unknown_type(object_type)
+    if (
+        no_body
+        and not request.headers.get("content-type", "").strip(" \t")
+        and not await request.body()
+    ):
+        return _bare_error(*no_body)
+    canonical = {_canonical(object_type) for object_type in types[:scoped]}
+    if not canonical <= _WRITE_SCOPES.keys():
+        return None
+    return _missing_scopes([s for t in _PAIR_ORDER if t in canonical for s in _WRITE_SCOPES[t]])
+
+
+#: The body of real's 401 for `OPTIONS`, which is not the INVALID_AUTHENTICATION one a route
+#: answers. Real's also carries a `correlationId`, after `message`, which this one leaves out.
+_OPTIONS_REFUSAL = {
+    "status": "error",
+    "message": "Any of the listed authentication credentials are missing",
+    "engagement": {
+        "service-to-service": "service-to-service not engaged. Metadata for service-to-service "
+        "request not found.",
+        "internal-cookie": "internal-cookie not engaged. You can get a new internal auth cookie "
+        "for host 'api.hubapi.com' by visiting following link from your current browser window: "
+        "https://tools.hubteam.com/login/host/api.hubapi.com .",
+        "app-cookie": "app-cookie not engaged. App cookie is not present on the request.",
+    },
+}
+
+# The paths a route here serves, and `merge`, each with the methods real takes on it in the order
+# its 405's `Allow` lists them (api.hubapi.com, 2026-10-19, 2026-10-22 and 2026-10-26).
+_ALLOWED_METHODS = (
+    (re.compile(r"/crm/v3/objects/[^/]+/(?:search|batch/read|merge)"), "POST,OPTIONS"),
+    (re.compile(r"/crm/v3/objects/[^/]+/[^/]+"), "DELETE,GET,OPTIONS,PATCH"),
+    (re.compile(r"/crm/v3/objects/[^/]+"), "POST,GET,OPTIONS"),
+    (re.compile(r"/crm/v4/objects/[^/]+/[^/]+/associations/[^/]+"), "GET,OPTIONS"),
+)
+
+
+def _admits_json(accept: str) -> bool:
+    """Whether an `Accept` names `application/json`, `application/*` or `*/*`, in any case and
+    whatever its `q`: `Application/JSON`, `APPLICATION/*`, `application/json;q=0` and `*/*;q=0` were
+    served on 2026-10-22, and `application/hal+json` was the 406."""
+    ranges = {entry.partition(";")[0].strip().lower() for entry in accept.split(",")}
+    return bool(ranges & {"application/json", "application/*", "*/*"})
+
+
+def answer_ahead_of_the_routes(request: Request) -> Response | None:
+    """Real's answer to a method or an `Accept` that no route here takes on a path one serves or on
+    `merge`, or None to go on to the routes. Measured against api.hubapi.com on 2026-09-30,
+    2026-10-19 and 2026-10-22 with a service key.
+
+    `OPTIONS` is :data:`_OPTIONS_REFUSAL` at 401, the key sent or not: on the listing, a record,
+    `search`, the listing of a type real cannot infer and the v4 associations path, and as a CORS
+    preflight, with no `Allow` and no CORS headers. A `GET`, `POST`, `PUT`, `PATCH` or `DELETE` the
+    path's `Allow` (:data:`_ALLOWED_METHODS`) does not list is the 405 :func:`_error_page` writes,
+    with no key as with one and ahead of the type: `GET`, `PUT`, `PATCH` and `DELETE` on `search`
+    and `batch/read`, `PUT`, `PATCH` and `DELETE` on the listing, `PUT` and `POST` on a record and
+    `PUT` on the v4 associations path were each that 405, and on 2026-10-26 so were `GET`, `PUT`,
+    `PATCH` and `DELETE` on `merge`, with `search`'s `Allow` rather than a record's. Every answer
+    on `search` carries `nosniff`, its `OPTIONS` and its 200 among them. Then an `Accept` that does
+    not :func:`_admits_json` is the 406 it writes, ahead of the credential, on each of those paths,
+    `POST` on `merge` among them (2026-10-26). Any other path goes on to the router: real's
+    `OPTIONS` on `/crm/v3/nonexistent-xyz` is not this 401, and its `GET` with `Accept: text/html`
+    is the 404 that path gets, not the 406. A `HEAD` arrives here as its `GET`
+    (``backlot.main.answer_head_as_the_get_without_its_body``).
+    """
+    path = request.scope["path"]
+    answered = _answered_ahead(request.method, path, request.headers.get("accept"))
+    if answered is None:
+        return None
+    status, allowed = answered
+    sniff = {"X-Content-Type-Options": "nosniff"} if path.endswith("/search") else {}
+    if status == 401:
+        return JSONResponse(status_code=401, content=_OPTIONS_REFUSAL, headers=sniff)
+    if status == 405:
+        return _error_page(request, 405, "Method Not Allowed", {"Allow": allowed, **sniff})
+    return _error_page(request, 406, "Not Acceptable", sniff)
+
+
+def answers_ahead_of_the_routes(method: str, path: str, accept: str | None) -> bool:
+    """Whether :func:`answer_ahead_of_the_routes` answers a request with this method, path and
+    `Accept` rather than going on to the routes."""
+    return _answered_ahead(method, path, accept) is not None
+
+
+def _answered_ahead(method: str, path: str, accept: str | None) -> tuple[int, str] | None:
+    """The status :func:`answer_ahead_of_the_routes` answers with and the path's `Allow`, or None
+    to go on to the routes."""
+    path = path.removeprefix("/hubspot")
+    allowed = next((methods for route, methods in _ALLOWED_METHODS if route.fullmatch(path)), None)
+    if allowed is None:
+        return None
+    if method == "OPTIONS":
+        return 401, allowed
+    if method in ("GET", "POST", "PUT", "PATCH", "DELETE") and method not in allowed.split(","):
+        return 405, allowed
+    if not _admits_json(accept or "*/*"):
+        return 406, allowed
+    return None
+
+
+# --------------------------------------------------------------------------- routes
+
+
+@router.get(
+    "/crm/v3/objects/{object_type}",
+    response_model=HubspotPage,
+    openapi_extra={"parameters": _P_LIST},
+)
+async def list_objects(object_type: str, request: Request):
+    caller = _caller(request)
+    if caller is None:
+        return _error(401, "Authentication credentials not found.", "INVALID_AUTHENTICATION")
+    spellings = _resolve_type(request, object_type)
+    if spellings is None:
+        return _unknown_type(object_type)
+    qp = request.query_params
+    limit = _clamp(qp.get("limit"), 10, _PAGE_MAX)
+    after_doc, err = _resolve_cursor(request, qp.get("after"))
+    if err is not None:
+        return err
+    archived = _flag(_first_query(qp, "archived"))
+    type_label = _NO_ARCHIVED_PAGING.get(_canonical(object_type))
+    if archived and type_label is not None:
+        return _error(
+            400,
+            f"Paging through deleted objects is not yet supported for object type {type_label}",
+        )
+    rows = store.list_hubspot_objects(
+        auth.conn(request),
+        spellings,
+        after_id=after_doc,
+        visible_ids=auth.visible_ids(request, caller),
+        limit=limit + 1,
+        archived=archived,
+    )
+    return _page(rows, limit, _keep(qp.get("properties")))
+
+
+@router.get(
+    "/crm/v3/objects/{object_type}/{record_id}",
+    response_model=HubspotObject,
+    openapi_extra={"parameters": _P_READ},
+)
+async def get_object(object_type: str, record_id: str, request: Request):
+    caller = _caller(request)
+    if caller is None:
+        return _error(401, "Authentication credentials not found.", "INVALID_AUTHENTICATION")
+    # The type is resolved ahead of the record: on api.hubapi.com, `/crm/v3/objects/nosuch/{id}`
+    # answered `Unable to infer object type from: nosuch` for a contact's id (2026-09-30) and for a
+    # non-numeric and a negative one (2026-10-12).
+    if _resolve_type(request, object_type) is None:
+        return _unknown_type(object_type)
+    record_id = _record_id(record_id)
+    if isinstance(record_id, JSONResponse):
+        return record_id
+    # One ACL-scoped query, not a resolve followed by a get_document refetch of the same row:
+    # `id` is the PRIMARY KEY, so the ACL clause can only narrow "found" to "not found", never
+    # redirect to a different row (see store.hubspot_by_id).
+    row = store.hubspot_by_id(auth.conn(request), record_id, auth.visible_ids(request, caller))
+    if (
+        row is None
+        or row["object_type"] not in _aliases(object_type)
+        or _hidden_archived(row, request)
+    ):
+        return _missing_record()
+    return _record(row, _keep(request.query_params.get("properties")))
+
+
+@router.post(
+    "/crm/v3/objects/{object_type}/search", response_model=HubspotPage, openapi_extra=_B_SEARCH
+)
+async def search_objects(object_type: str, request: Request):
+    caller = _caller(request)
+    if caller is None:
+        return _error(401, "Authentication credentials not found.", "INVALID_AUTHENTICATION")
+    spellings = _resolve_type(request, object_type)
+    if spellings is None:
+        return _unknown_type(object_type)
+    body = await json_body(request)
+    before, refused = _non_standard_number(await request.body())
+    # Before `after`: real refuses the operator first when the cursor is one it can parse but
+    # names no record (measured 2026-10-06).
+    refused = _refuse_an_operator(await request.body(), body, before) or refused
+    if refused is not None:
+        return refused
+    limit = _clamp(body.get("limit"), 10, _PAGE_MAX)
+    visible = auth.visible_ids(request, caller)
+    conn = auth.conn(request)
+    after_doc, err = _resolve_cursor(request, body.get("after"))
+    if err is not None:
+        return err
+
+    # Filters may name ANY property, so they are evaluated over the JSON column rather than compiled
+    # to SQL; the object-type and ACL predicates stay in SQL. The whole object type is matched on
+    # every request, NOT just the rows past the cursor: `total` is a property of the query, so it
+    # must not shrink as the caller pages. `sorts` then orders the full match set, which is the only
+    # place a stable order can be established.
+    # Read only the columns the scan will actually use. `title`/`content` are needed solely to match
+    # a free-text `query`, and `content` is the widest column there is (a note's whole body), so
+    # pulling it for every row of a 69k-row object type dwarfs the filtering itself.
+    # `id` rides along as the row's identity, which is also what `after` pages on.
+    cols = "id, object_type, properties, archived, created_ts, updated_ts, owner_display" + (
+        ", title, content" if (body.get("query") or "").strip() else ""
+    )
+    pre = _sql_prefilter(body)
+    hits: list = []
+    cursor = None
+    while True:
+        batch = store.list_hubspot_objects(
+            conn,
+            spellings,
+            after_id=cursor,
+            visible_ids=visible,
+            limit=2000,
+            columns=cols,
+            prefilter=pre,
+        )
+        if not batch:
+            break
+        cursor = batch[-1]["id"]
+        hits += [r for r in batch if _matches(r, body)]
+    total = len(hits)
+    hits = _sorted(hits, body.get("sorts"))
+
+    if after_doc is not None:
+        ids = [r["id"] for r in hits]
+        if after_doc not in ids:
+            return _error(400, f"Invalid 'after' cursor: {body.get('after')}")
+        hits = hits[ids.index(after_doc) + 1 :]
+    out = _page(hits, limit, _keep(body.get("properties")))
+    out["total"] = total
+    return out
+
+
+@router.post(
+    "/crm/v3/objects/{object_type}/batch/read", response_model=HubspotPage, openapi_extra=_B_BATCH
+)
+async def batch_read(object_type: str, request: Request):
+    caller = _caller(request)
+    if caller is None:
+        return _error(401, "Authentication credentials not found.", "INVALID_AUTHENTICATION")
+    spellings = _resolve_type(request, object_type)
+    if spellings is None:
+        return _unknown_type(object_type)
+    body = await json_body(request)
+    before, refused = _non_standard_number(await request.body())
+    refused = _refuse_a_batch_read_shape(await request.body(), body, before) or refused
+    if refused is not None:
+        return refused
+    inputs = body.get("inputs") or []
+    raw = await request.body()
+    if len({_batch_read_id(raw, i, item) for i, item in enumerate(inputs)}) > _HUBSPOT_BATCH_MAX:
+        return _error(400, _HUBSPOT_BATCH_TOO_MANY)
+    conn, visible = auth.conn(request), auth.visible_ids(request, caller)
+    keep = _keep(body.get("properties"))
+    results, errors = [], []
+    for i, item in enumerate(inputs):
+        rid = _batch_read_id(raw, i, item)
+        # One ACL-scoped query, not a resolve followed by a get_document refetch of the same
+        # row -- see get_object's comment for why the collapse is safe.
+        row = store.hubspot_by_id(conn, rid, visible)
+        if (
+            row is None
+            or row["object_type"] not in _aliases(object_type)
+            or _hidden_archived(row, request)
+        ):
+            errors.append(
+                {
+                    "status": "error",
+                    "category": "OBJECT_NOT_FOUND",
+                    "message": f"Could not get some {object_type}. Some of the ids provided "
+                    f"were not found.",
+                    "context": {"id": [rid]},
+                }
+            )
+            continue
+        results.append(_record(row, keep))
+    # A partial batch is **207** with `numErrors` + `errors`, and `status` stays COMPLETE — its
+    # allowed values are PENDING/PROCESSING/CANCELED/COMPLETE, so inventing "PARTIAL" would make the
+    # official client deserialize into the no-errors model and drop the error detail on the floor.
+    out: dict = {"status": "COMPLETE", "results": results}
+    if not errors:
+        return out
+    out["numErrors"] = len(errors)
+    out["errors"] = errors
+    return JSONResponse(status_code=207, content=out)
+
+
+@router.get(
+    "/crm/v4/objects/{object_type}/{record_id}/associations/{to_object_type}",
+    response_model=HubspotPage,
+    openapi_extra={"parameters": _P_ASSOC},
+)
+async def list_associations(
+    object_type: str, record_id: str, to_object_type: str, request: Request
+):
+    caller = _caller(request)
+    if caller is None:
+        return _error(401, "Authentication credentials not found.", "INVALID_AUTHENTICATION")
+    # In the order real answers them (api.hubapi.com, 2026-09-30 for the types and the empty page,
+    # 2026-10-12 and 2026-10-14 for the rest): a type real cannot infer is its 400 on either side of
+    # the path, the source's when both are; a record id it won't look up is the 404 `_record_id`
+    # describes; then the `after` cursor; then a record that does not exist, or is of another type,
+    # is an empty page, not the record route's HTML 404. The target is read under any of its
+    # spellings (`company` and `0-2` answer as `companies`).
+    for name in (object_type, to_object_type):
+        if _resolve_type(request, name) is None:
+            return _unknown_type(name)
+    record_id = _record_id(record_id)
+    if isinstance(record_id, JSONResponse):
+        return record_id
+    conn, visible = auth.conn(request), auth.visible_ids(request, caller)
+    limit = _clamp(request.query_params.get("limit"), _ASSOC_PAGE_MAX, _ASSOC_PAGE_MAX)
+    after_to, err = _resolve_cursor(request, request.query_params.get("after"))
+    if err is not None:
+        return err
+    # One ACL-scoped query, not a resolve followed by a get_document refetch of the same row --
+    # see get_object's comment for why the collapse is safe.
+    row = store.hubspot_by_id(conn, record_id, visible)
+    if row is None or row["object_type"] not in _aliases(object_type):
+        return {"results": []}
+    # limit+1 for the same reason listings do it: the extra row is the only evidence of a further
+    # page, and without paging here every association past the first page would be unreachable.
+    rows = store.hubspot_associations(
+        conn,
+        row["id"],
+        _aliases(to_object_type),
+        after_to_id=after_to,
+        visible_ids=visible,
+        limit=limit + 1,
+    )
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    out: dict = {
+        "results": [
+            {
+                # The target's own served id, stored on the association row itself —
+                # there is no join and no re-hash, because the link names the target by the id
+                # the API reports it under. `int`, because real v4 sends this one as a NUMBER
+                # while the v3 `id` beside it is a string, and the official python client models
+                # it as an int — a typed SDK rejects the string the TEXT column holds.
+                "toObjectId": int(r["to_id"]),
+                "associationTypes": [
+                    {
+                        "category": r["assoc_category"],
+                        "typeId": r["assoc_type_id"],
+                        "label": r["label"],
+                    }
+                ],
+            }
+            for r in rows
+        ]
+    }
+    if has_more:
+        after = out["results"][-1]["toObjectId"]
+        out["paging"] = {"next": {"after": after, "link": f"?after={after}"}}
+    return out
