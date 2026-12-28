@@ -1,0 +1,88 @@
+name: replay
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  lint:
+    name: lint
+    runs-on: preloop-ubuntu-26.04-2vcpu-8gb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - name: Install ruff
+        run: pip install "ruff==0.15.22"
+      - name: ruff format --check
+        run: ruff format --check .
+      - name: ruff check
+        run: ruff check .
+      - name: ruff check --preview --select PLW1514
+        run: ruff check --preview --select PLW1514 .
+      - name: Prose checks on the comments and docstrings a pull request adds
+        if: github.event_name == 'pull_request'
+        run: python scripts/prose_check.py --github HEAD^1
+  test:
+    name: test
+    runs-on: preloop-ubuntu-26.04-8vcpu-16gb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
+      - name: Install
+        run: uv sync --all-extras --locked --python 3.13
+      - name: Install the HubSpot reader past its stale pin
+        run: uv pip install --no-deps "llama-index-readers-hubspot<0.6"
+      - name: Fetch the AWS MCP server the S3 test drives
+        run: uv tool install --with "mcp<2" "awslabs.aws-api-mcp-server@latest"
+      - name: Wait for the Docker daemon
+        run: |
+          start=$SECONDS
+          failed=0
+          until out=$(timeout 10 docker info --format '{{.OSType}}' 2>&1); do
+            code=$?
+            failed=$((failed + 1))
+            echo "attempt $failed exited $code at $((SECONDS - start)) s: ${out%%$'\n'*}"
+            if (( SECONDS - start >= 120 )); then
+              echo "::warning::docker info did not answer in $failed attempts over two minutes"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "docker info answered $out at $((SECONDS - start)) s, after $failed failed attempts"
+      - name: Unit tests
+        env:
+          PYTHONWARNDEFAULTENCODING: "1"
+          BACKLOT_TEST_REQUIRE_DOCKER: "1"
+        run: uv run --no-sync pytest -rs -n auto
+      - name: Install the Linear example's dependencies
+        working-directory: examples/using-official-sdk/linear
+        run: npm install
+      - name: Typecheck the Linear example
+        working-directory: examples/using-official-sdk/linear
+        run: npx tsc --noEmit
+      - name: Run the Linear example against a server it starts itself
+        working-directory: examples/using-official-sdk/linear
+        env:
+          PYTHON: ${{ github.workspace }}/.venv/bin/python
+          BACKLOT_TELEMETRY: "0"
+        run: npx tsx index.ts
+      - name: Check the SDK's fragments against the schema Backlot serves
+        if: ${{ !cancelled() }}
+        run: >-
+          uv run --no-sync python scripts/linear_sdk_fragments.py
+          examples/using-official-sdk/linear/node_modules/@linear/sdk/dist/index.mjs
