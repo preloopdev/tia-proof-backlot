@@ -9,23 +9,29 @@ jobs:
     name: diag
     runs-on: preloop-ubuntu-26.04-2vcpu-8gb
     steps:
-      - name: Environment names and terminal size (before checkout)
+      - name: Terminal size before setup
         run: |
-          echo "ENV-NAMES-BEGIN"
-          compgen -e | sort
-          echo "ENV-NAMES-END"
-          echo "COLUMNS=${COLUMNS-<unset>} LINES=${LINES-<unset>}"
+          echo "DIAG1 COLUMNS=${COLUMNS-<unset>} LINES=${LINES-<unset>}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Environment names and terminal size (after checkout)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - name: Terminal size after setup-python
         run: |
-          echo "ENV-NAMES-BEGIN"
-          compgen -e | sort
-          echo "ENV-NAMES-END"
-          echo "COLUMNS=${COLUMNS-<unset>} LINES=${LINES-<unset>}"
-      - name: uv child environment
+          echo "DIAG2 COLUMNS=${COLUMNS-<unset>} LINES=${LINES-<unset>}"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "22"
+      - name: Terminal size after setup-node
         run: |
-          command -v uv >/dev/null && uv run --no-sync python -c "import os; print('UVCHILD COLUMNS=%r LINES=%r' % (os.environ.get('COLUMNS'), os.environ.get('LINES')))"
-          env -u COLUMNS -u LINES command -v uv >/dev/null && uv run --no-sync python -c "import os; print('UVCHILD-UNSET COLUMNS=%r LINES=%r' % (os.environ.get('COLUMNS'), os.environ.get('LINES')))"
+          echo "DIAG3 COLUMNS=${COLUMNS-<unset>} LINES=${LINES-<unset>}"
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
+      - name: Terminal size after setup-uv, uv child env
+        run: |
+          echo "DIAG4 COLUMNS=${COLUMNS-<unset>} LINES=${LINES-<unset>}"
+          grep -oE "^[A-Za-z_][A-Za-z0-9_]*=" "$GITHUB_ENV" | sort | tr -d '=' | sed 's/^/GITHUB_ENV_NAME /'
+          uv run --no-sync python -c "import os; print('UVCHILD COLUMNS=%r LINES=%r' % (os.environ.get('COLUMNS'), os.environ.get('LINES')))"
+          env -u COLUMNS -u LINES uv run --no-sync python -c "import os; print('UVCHILD-UNSET COLUMNS=%r LINES=%r' % (os.environ.get('COLUMNS'), os.environ.get('LINES')))"
