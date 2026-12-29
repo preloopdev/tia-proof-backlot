@@ -5,4 +5,4 @@ jobs:
   stub:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "release stub: no release automation in this proof copy"
+      - run: echo "release stub - no release automation in this proof copy"

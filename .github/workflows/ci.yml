@@ -5,4 +5,4 @@ jobs:
   stub:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "ci stub: real CI runs in replay.yml for this proof copy"
+      - run: echo "ci stub - real CI runs in replay.yml for this proof copy"
