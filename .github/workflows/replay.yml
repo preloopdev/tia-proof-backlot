@@ -68,7 +68,7 @@ jobs:
         env:
           PYTHONWARNDEFAULTENCODING: "1"
           BACKLOT_TEST_REQUIRE_DOCKER: "1"
-        run: uv run --no-sync pytest -rs -n auto
+        run: env -u COLUMNS -u LINES uv run --no-sync pytest -rs -n auto
       - name: Install the Linear example's dependencies
         working-directory: examples/using-official-sdk/linear
         run: npm install
