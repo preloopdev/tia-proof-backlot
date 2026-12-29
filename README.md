@@ -23,7 +23,7 @@ backlot import --bundled   # a corpus ships with the package; nothing to fetch o
 backlot serve              # every supported API, at http://127.0.0.1:8000
 ```
 
-Point an official SDK at it by changing one base URL:
+Point an official SDK at Backlot by changing one base URL:
 
 ```python
 from slack_sdk import WebClient  # pip install slack_sdk
