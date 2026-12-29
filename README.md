@@ -15,7 +15,7 @@ Backlot is a local emulator for Slack, Gmail, Google Drive, GitHub, Jira, Notion
 
 ![Connecting Slack to an app, two ways, side by side. On the left, the real Slack API: create a workspace, register an app, add a bot user, pick OAuth scopes, register a redirect URL, install to the workspace — then wait on an admin to approve it, with still zero API calls made. On the right, Backlot: pip install, backlot serve, and one changed base URL, after which a conversations.history response comes back with the same fields, pagination and per-document ACLs. A day gone, against seconds.](assets/demo.gif)
 
-## Try it in 60 seconds
+## Try it in about 60 seconds
 
 ```bash
 pip install backlot
