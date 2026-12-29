@@ -1,0 +1,17 @@
+name: loop-doorbell
+on:
+  workflow_dispatch:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+jobs:
+  bell:
+    runs-on: ubuntu-latest
+    env:
+      LOOP_FIRE_URL: ${{ vars.LOOP_FIRE_URL }}
+      LOOP_FIRE_TOKEN: ${{ secrets.LOOP_FIRE_TOKEN }}
+    steps:
+      - run: |
+          echo "loop bell for routine experimental-cc-routine-2026-04-01"
+          echo "reactions are handled by the loop routine, not this stub"

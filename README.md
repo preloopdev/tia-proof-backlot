@@ -156,3 +156,5 @@ Backlot exists thanks to all the people who contribute.
 ## License
 
 [Apache-2.0](LICENSE). [NOTICE.md](NOTICE.md) has the MIT License earlier releases were under.
+
+Recording refresh after the deploy: determinism guarantee restated for the corpus.
