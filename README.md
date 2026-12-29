@@ -19,7 +19,7 @@ Backlot is a local emulator for Slack, Gmail, Google Drive, GitHub, Jira, Notion
 
 ```bash
 pip install backlot
-backlot import --bundled   # a corpus ships with the package; nothing to fetch or write
+backlot import --bundled   # a corpus ships with the package, so there is nothing to fetch or write
 backlot serve              # every supported API, at http://127.0.0.1:8000
 ```
 
