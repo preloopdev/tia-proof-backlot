@@ -1,0 +1,31 @@
+name: diag-env
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  diag:
+    name: diag
+    runs-on: preloop-ubuntu-26.04-2vcpu-8gb
+    steps:
+      - name: Environment names and terminal size (before checkout)
+        run: |
+          echo "ENV-NAMES-BEGIN"
+          compgen -e | sort
+          echo "ENV-NAMES-END"
+          echo "COLUMNS=${COLUMNS-<unset>} LINES=${LINES-<unset>}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Environment names and terminal size (after checkout)
+        run: |
+          echo "ENV-NAMES-BEGIN"
+          compgen -e | sort
+          echo "ENV-NAMES-END"
+          echo "COLUMNS=${COLUMNS-<unset>} LINES=${LINES-<unset>}"
+      - name: uv child environment
+        run: |
+          command -v uv >/dev/null && uv run --no-sync python -c "import os; print('UVCHILD COLUMNS=%r LINES=%r' % (os.environ.get('COLUMNS'), os.environ.get('LINES')))"
+          env -u COLUMNS -u LINES command -v uv >/dev/null && uv run --no-sync python -c "import os; print('UVCHILD-UNSET COLUMNS=%r LINES=%r' % (os.environ.get('COLUMNS'), os.environ.get('LINES')))"
