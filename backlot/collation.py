@@ -1,4 +1,4 @@
-"""The collation Drive's ``orderBy=name_natural`` sorts an English-language account's names by:
+"""The collation the Drive's ``orderBy=name_natural`` sorts an English-language account's names by:
 ICU's root collation at tertiary strength, with numeric ordering on, over the name with its ASCII
 capitals lowered, so ``A`` ties ``a`` where ``Ä`` sorts after ``ä`` and ``ⓐ`` after ``a``.
 
