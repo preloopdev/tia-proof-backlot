@@ -327,3 +327,12 @@ _FOLDED_TO = {
 
 #: :meth:`str.translate`'s table: each character's code point to what it folds to.
 TABLE = {ord(ch): folded for folded, chars in _FOLDED_TO.items() for ch in chars}
+
+
+def fold_to_ascii(text: str) -> str:
+    """Fold `text` to ASCII the way Lucene's `ASCIIFoldingFilter` does.
+
+    Every character in :data:`TABLE` is replaced by what it folds to;
+    all other characters pass through unchanged.
+    """
+    return text.translate(TABLE)
