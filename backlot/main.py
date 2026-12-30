@@ -160,6 +160,7 @@ async def lifespan(app: FastAPI):
         conn.close()
 
 
+# The application object: lifespan startup opens the corpus DB and starts the cache warm-up.
 app = FastAPI(
     # The server's name, never a corpus's: it reaches /openapi.json and every generated client.
     title="Backlot",
