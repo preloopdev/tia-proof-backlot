@@ -52,7 +52,7 @@ def _binary_sort(a, lo, hi, start, c):
     while start < hi:
         pivot, left, right = a[start], lo, start
         while left < right:
-            mid = (left + right) >> 1
+            mid = (left + right) // 2
             if c(pivot, a[mid]) < 0:
                 right = mid
             else:
